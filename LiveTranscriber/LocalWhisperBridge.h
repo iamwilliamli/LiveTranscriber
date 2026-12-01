@@ -27,6 +27,18 @@ typedef void (^LocalWhisperBridgeProgressHandler)(double progress);
                                                                error:(NSError **)error
     NS_SWIFT_NAME(transcribeSamples(_:modelPath:languageCode:useCoreMLEncoder:progressHandler:));
 
+/// Same as above, but lets the caller disable Metal. iOS does not allow GPU work
+/// from a backgrounded app, so callers pass `useGPU = NO` while the app is in the
+/// background (for example while recording with the screen locked).
++ (nullable NSArray<LocalWhisperBridgeSegment *> *)transcribeSamples:(NSData *)samples
+                                                           modelPath:(NSString *)modelPath
+                                                        languageCode:(NSString *)languageCode
+                                                    useCoreMLEncoder:(BOOL)useCoreMLEncoder
+                                                              useGPU:(BOOL)useGPU
+                                                     progressHandler:(nullable LocalWhisperBridgeProgressHandler)progressHandler
+                                                               error:(NSError **)error
+    NS_SWIFT_NAME(transcribeSamples(_:modelPath:languageCode:useCoreMLEncoder:useGPU:progressHandler:));
+
 @end
 
 NS_ASSUME_NONNULL_END

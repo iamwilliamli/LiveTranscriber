@@ -24,6 +24,10 @@ All notable changes to LiveTranscriber will be documented in this file.
 
 ### Fixed
 
+- Fixed recordings silently stopping after a phone call, Siri, another app taking the microphone, or a media services reset; capture now resumes automatically and shows an "Interrupted" status while waiting.
+- Fixed local Whisper live and saved-recording transcription failing in the background by falling back to the CPU, since iOS rejects GPU work from backgrounded apps.
+- Fixed live local Whisper retrying a failed chunk in a tight loop, which pinned the CPU and repeated the same error.
+- Fixed stopping a recording from the background (Live Activity, Control Center, Siri) being suspended mid-finalization by holding a background task until the file and transcript are finalized.
 - Fixed iOS 26 summary generation returning English summaries for Chinese semantic notes by adding explicit expected-output-language prompts, language-script validation, and a retry path.
 - Fixed poor iOS 26 FoundationModels summaries caused by schema/JSON-style prompting that copied or lightly rewrote noisy ASR text.
 - Fixed the iOS 26 runtime dyld crash caused by iOS 27 structured FoundationModels symbols by isolating `@Generable` and `respond(...generating:)` usage in the iOS 27-only helper framework loaded behind an availability check.

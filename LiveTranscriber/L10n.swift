@@ -740,6 +740,11 @@ enum L10n {
             defaultValue: "Recording",
             comment: "Recording status while recording is active."
         )
+        static let interrupted = L10n.resource(
+            "recording.status.interrupted",
+            defaultValue: "Interrupted, waiting to resume",
+            comment: "Recording status while the microphone is interrupted (phone call, Siri, another app) and the app is waiting to resume capture."
+        )
         static let paused = L10n.resource(
             "recording.status.paused",
             defaultValue: "Paused",

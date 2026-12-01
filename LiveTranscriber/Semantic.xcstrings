@@ -10751,6 +10751,47 @@
         }
       }
     },
+    "recording.status.interrupted" : {
+      "comment" : "Recording status while the microphone is interrupted (phone call, Siri, another app) and the app is waiting to resume capture.",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterbrochen – wird fortgesetzt"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Interrupted, waiting to resume"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "中断されました。再開を待っています"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Onderbroken, wacht om te hervatten"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "录音被中断，等待恢复"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "錄音被中斷，等待恢復"
+          }
+        }
+      }
+    },
     "recording.status.paused" : {
       "comment" : "Recording status when paused.",
       "extractionState" : "stale",

@@ -4,6 +4,7 @@ import CoreMedia
 import Foundation
 import OSLog
 import Speech
+import UIKit
 
 private let liveTranscriptionLogger = Logger(subsystem: "com.reddownloader.LiveTranscriber", category: "LiveTranscription")
 
@@ -633,7 +634,8 @@ final class LiveTranscriptionManager: ObservableObject {
             analyzerSourceFormat: analyzerSourceFormat,
             writer: writer,
             analyzerPipeline: prepared.pipeline,
-            inputLevelObserver: makeInputLevelObserver()
+            inputLevelObserver: makeInputLevelObserver(),
+            eventHandler: makeCaptureSessionEventHandler()
         )
 
         analyzer = prepared.analyzer
@@ -665,7 +667,8 @@ final class LiveTranscriptionManager: ObservableObject {
             analyzerSourceFormat: analyzerSourceFormat,
             writer: writer,
             analyzerPipeline: nil,
-            inputLevelObserver: makeInputLevelObserver()
+            inputLevelObserver: makeInputLevelObserver(),
+            eventHandler: makeCaptureSessionEventHandler()
         )
 
         captureRecordingPipeline = capturePipeline
@@ -717,7 +720,8 @@ final class LiveTranscriptionManager: ObservableObject {
             writer: writer,
             analyzerPipeline: nil,
             localWhisperPipeline: localWhisperPipeline,
-            inputLevelObserver: makeInputLevelObserver()
+            inputLevelObserver: makeInputLevelObserver(),
+            eventHandler: makeCaptureSessionEventHandler()
         )
 
         self.localWhisperPipeline = localWhisperPipeline
@@ -734,6 +738,70 @@ final class LiveTranscriptionManager: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.handleInputLevel(observation)
             }
+        }
+    }
+
+    private func makeCaptureSessionEventHandler() -> @Sendable (CaptureSessionRecordingPipeline.Event) -> Void {
+        { [weak self] event in
+            Task { @MainActor [weak self] in
+                await self?.handleCaptureSessionEvent(event)
+            }
+        }
+    }
+
+    /// Keeps a recording alive across audio interruptions.
+    ///
+    /// Without this, a phone call, Siri, another app taking the microphone, or a media
+    /// services reset stops the capture session while the UI and Live Activity still
+    /// report "Recording", and audio after the interruption is silently lost.
+    private func handleCaptureSessionEvent(_ event: CaptureSessionRecordingPipeline.Event) async {
+        guard isRecording, !isPaused, let pipeline = captureRecordingPipeline else {
+            return
+        }
+
+        switch event {
+        case .interrupted:
+            statusText = String(localized: L10n.RecordingStatus.interrupted)
+            await updateLiveActivityFromCurrentState(isRecording: false)
+        case .interruptionEnded:
+            await recoverCaptureSession(pipeline, reason: "interruption ended")
+        case let .runtimeError(message, isMediaServicesReset):
+            let reason = isMediaServicesReset ? "media services reset" : "runtime error: \(message)"
+            await recoverCaptureSession(pipeline, reason: reason)
+        }
+    }
+
+    private func recoverCaptureSession(_ pipeline: CaptureSessionRecordingPipeline, reason: String) async {
+        guard isRecording, !isPaused, captureRecordingPipeline === pipeline else {
+            return
+        }
+
+        // AVCaptureSession often restarts on its own when an interruption ends.
+        if await pipeline.isRunning() {
+            statusText = String(localized: L10n.RecordingStatus.recording)
+            await updateLiveActivityFromCurrentState(isRecording: true)
+            return
+        }
+
+        do {
+            // An interruption or media services reset deactivates the app audio session,
+            // so it has to be configured again before capture can restart.
+            try await configureAudioSession()
+            guard isRecording, !isPaused, captureRecordingPipeline === pipeline else {
+                return
+            }
+            try await pipeline.start()
+            liveTranscriptionLogger.notice("Recording capture resumed after \(reason, privacy: .public)")
+            statusText = String(localized: L10n.RecordingStatus.recording)
+            await updateLiveActivityFromCurrentState(isRecording: true)
+        } catch {
+            // Keep the recording open so Stop still saves everything captured so far.
+            liveTranscriptionLogger.error(
+                "Recording capture could not resume after \(reason, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            statusText = String(localized: L10n.RecordingStatus.interrupted)
+            errorText = String(format: String(localized: L10n.SpeechText.recordingResumeFailedFormat), error.localizedDescription)
+            await updateLiveActivityFromCurrentState(isRecording: false)
         }
     }
 
@@ -773,6 +841,17 @@ final class LiveTranscriptionManager: ObservableObject {
 
     @discardableResult
     func stopRecording(endingLiveActivity: Bool = true) async -> RecordingDraft? {
+        // Stopping is often triggered while the app is in the background (Live Activity,
+        // Control Center, Siri, lock screen). Once capture stops and the audio session is
+        // deactivated the app loses its audio background privilege and can be suspended
+        // mid-finalization, leaving a truncated audio file or a lost transcript tail.
+        // Hold a background task assertion until finalization is done.
+        let backgroundTask = BackgroundTaskAssertion(name: "LiveTranscriber.finalizeRecording")
+        defer { backgroundTask.end() }
+        return await finalizeRecording(endingLiveActivity: endingLiveActivity)
+    }
+
+    private func finalizeRecording(endingLiveActivity: Bool) async -> RecordingDraft? {
         guard isRecording || isPreparing || captureRecordingPipeline != nil || currentAudioURL != nil else {
             return nil
         }
@@ -1488,6 +1567,28 @@ final class LiveTranscriptionManager: ObservableObject {
 
 }
 
+/// Keeps the app running briefly after it moves to the background so in-flight work can finish.
+@MainActor
+private final class BackgroundTaskAssertion {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+    init(name: String) {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.end()
+            }
+        }
+    }
+
+    func end() {
+        guard identifier != .invalid else {
+            return
+        }
+        UIApplication.shared.endBackgroundTask(identifier)
+        identifier = .invalid
+    }
+}
+
 private struct LiveActivitySnapshot: Equatable {
     var status: String
     var languageName: String
@@ -1931,6 +2032,14 @@ private final class CaptureSessionRecordingPipeline: NSObject, AVCaptureAudioDat
         let durationSeconds: TimeInterval
     }
 
+    /// Session lifecycle events the owner must react to so a recording does not
+    /// silently stop (phone call, Siri, another app taking the mic, media services reset).
+    enum Event: Sendable {
+        case interrupted(reason: String)
+        case interruptionEnded
+        case runtimeError(message: String, isMediaServicesReset: Bool)
+    }
+
     private let session = AVCaptureSession()
     private let output = AVCaptureAudioDataOutput()
     private let sessionQueue = DispatchQueue(label: "com.reddownloader.live-transcription.capture-session", qos: .userInitiated)
@@ -1951,6 +2060,8 @@ private final class CaptureSessionRecordingPipeline: NSObject, AVCaptureAudioDat
     private var reportedFailureStages = Set<String>()
     private var lastInputLevelReportFrame: AVAudioFramePosition?
     private var maximumInputLevel: Float = 0
+    private let eventHandler: (@Sendable (Event) -> Void)?
+    private var sessionObservers: [NSObjectProtocol] = []
 
     init(
         recordingFormat: AVAudioFormat,
@@ -1958,7 +2069,8 @@ private final class CaptureSessionRecordingPipeline: NSObject, AVCaptureAudioDat
         writer: AudioFileWriter,
         analyzerPipeline: AnalyzerInputPipeline?,
         localWhisperPipeline: LiveLocalWhisperPipeline? = nil,
-        inputLevelObserver: (@Sendable (RecordingInputLevelObservation) -> Void)? = nil
+        inputLevelObserver: (@Sendable (RecordingInputLevelObservation) -> Void)? = nil,
+        eventHandler: (@Sendable (Event) -> Void)? = nil
     ) {
         self.recordingFormat = recordingFormat
         self.analyzerSourceFormat = analyzerSourceFormat
@@ -1966,9 +2078,55 @@ private final class CaptureSessionRecordingPipeline: NSObject, AVCaptureAudioDat
         self.analyzerPipeline = analyzerPipeline
         self.localWhisperPipeline = localWhisperPipeline
         self.inputLevelObserver = inputLevelObserver
+        self.eventHandler = eventHandler
         recordingConverter = CaptureSampleBufferAudioConverter(targetFormat: recordingFormat)
         analyzerConverter = CaptureSampleBufferAudioConverter(targetFormat: analyzerSourceFormat)
         super.init()
+        observeSessionNotifications()
+    }
+
+    deinit {
+        for observer in sessionObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func observeSessionNotifications() {
+        let center = NotificationCenter.default
+        sessionObservers = [
+            center.addObserver(
+                forName: AVCaptureSession.wasInterruptedNotification,
+                object: session,
+                queue: nil
+            ) { [weak self] notification in
+                let reason = (notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber)
+                    .flatMap { AVCaptureSession.InterruptionReason(rawValue: $0.intValue) }
+                    .map { String(describing: $0) } ?? "unknown"
+                liveTranscriptionLogger.notice("AVCapture session interrupted reason=\(reason, privacy: .public)")
+                self?.eventHandler?(.interrupted(reason: reason))
+            },
+            center.addObserver(
+                forName: AVCaptureSession.interruptionEndedNotification,
+                object: session,
+                queue: nil
+            ) { [weak self] _ in
+                liveTranscriptionLogger.notice("AVCapture session interruption ended")
+                self?.eventHandler?(.interruptionEnded)
+            },
+            center.addObserver(
+                forName: AVCaptureSession.runtimeErrorNotification,
+                object: session,
+                queue: nil
+            ) { [weak self] notification in
+                let error = notification.userInfo?[AVCaptureSessionErrorKey] as? AVError
+                let message = error?.localizedDescription ?? String(localized: L10n.Common.unknown)
+                let isMediaServicesReset = error?.code == .mediaServicesWereReset
+                liveTranscriptionLogger.error(
+                    "AVCapture session runtime error mediaServicesReset=\(isMediaServicesReset, privacy: .public): \(message, privacy: .public)"
+                )
+                self?.eventHandler?(.runtimeError(message: message, isMediaServicesReset: isMediaServicesReset))
+            }
+        ]
     }
 
     func start() async throws {
@@ -1989,6 +2147,14 @@ private final class CaptureSessionRecordingPipeline: NSObject, AVCaptureAudioDat
                 } catch {
                     continuation.resume(throwing: error)
                 }
+            }
+        }
+    }
+
+    func isRunning() async -> Bool {
+        await withCheckedContinuation { continuation in
+            sessionQueue.async {
+                continuation.resume(returning: self.session.isRunning)
             }
         }
     }
@@ -2584,6 +2750,11 @@ private final class LiveLocalWhisperPipeline: @unchecked Sendable {
             bufferedSamples.removeFirst(frameCount)
             bufferedStartFrame += frameCount
         } catch {
+            // Drop the failed chunk so the audio timeline keeps advancing. Without this,
+            // runAvailableChunks() retries the same chunk forever, pinning the CPU and
+            // flooding the UI with the same error while the recording continues.
+            bufferedSamples.removeFirst(frameCount)
+            bufferedStartFrame += frameCount
             if !cancelled {
                 errorHandler(error)
             }
@@ -2609,13 +2780,29 @@ private final class LiveLocalWhisperPipeline: @unchecked Sendable {
             return Data(bytes: baseAddress, count: buffer.count * MemoryLayout<Float>.stride)
         }
 
-        return try LocalWhisperBridge.transcribeSamples(
-            sampleData,
-            modelPath: modelURL.path,
-            languageCode: languageCode.isEmpty ? "auto" : languageCode,
-            useCoreMLEncoder: useCoreMLEncoder,
-            progressHandler: nil
-        )
+        let resolvedLanguageCode = languageCode.isEmpty ? "auto" : languageCode
+        let useGPU = AppGPUAvailability.shared.allowsGPUWork
+        do {
+            return try LocalWhisperBridge.transcribeSamples(
+                sampleData,
+                modelPath: modelURL.path,
+                languageCode: resolvedLanguageCode,
+                useCoreMLEncoder: useCoreMLEncoder,
+                useGPU: useGPU,
+                progressHandler: nil
+            )
+        } catch where useGPU && !AppGPUAvailability.shared.allowsGPUWork {
+            // The app was backgrounded (e.g. screen locked) while this chunk ran on the GPU.
+            // iOS rejects Metal work from the background, so retry this chunk on the CPU.
+            return try LocalWhisperBridge.transcribeSamples(
+                sampleData,
+                modelPath: modelURL.path,
+                languageCode: resolvedLanguageCode,
+                useCoreMLEncoder: useCoreMLEncoder,
+                useGPU: false,
+                progressHandler: nil
+            )
+        }
     }
 }
 

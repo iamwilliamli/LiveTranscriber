@@ -341,6 +341,22 @@ static NSString *LTWhisperModelPathForCoreMLEncoderPreference(NSString *modelPat
                                          useCoreMLEncoder:(BOOL)useCoreMLEncoder
                                            progressHandler:(LocalWhisperBridgeProgressHandler)progressHandler
                                                      error:(NSError **)error {
+    return [self transcribeSamples:samples
+                         modelPath:modelPath
+                      languageCode:languageCode
+                  useCoreMLEncoder:useCoreMLEncoder
+                            useGPU:YES
+                   progressHandler:progressHandler
+                             error:error];
+}
+
++ (NSArray<LocalWhisperBridgeSegment *> *)transcribeSamples:(NSData *)samples
+                                                 modelPath:(NSString *)modelPath
+                                              languageCode:(NSString *)languageCode
+                                         useCoreMLEncoder:(BOOL)useCoreMLEncoder
+                                                    useGPU:(BOOL)useGPU
+                                           progressHandler:(LocalWhisperBridgeProgressHandler)progressHandler
+                                                     error:(NSError **)error {
     if (samples.length == 0 || samples.length % sizeof(float) != 0) {
         if (error != NULL) {
             *error = LTWhisperMakeError(LocalWhisperBridgeErrorInvalidSamples, @"The local Whisper audio buffer is invalid.");
@@ -362,7 +378,7 @@ static NSString *LTWhisperModelPathForCoreMLEncoderPreference(NSString *modelPat
     }
 
     struct whisper_context_params contextParams = runtime.context_default_params();
-    contextParams.use_gpu = true;
+    contextParams.use_gpu = useGPU ? true : false;
 
     NSString *temporaryModelDirectory = nil;
     NSString *loadModelPath = LTWhisperModelPathForCoreMLEncoderPreference(modelPath, useCoreMLEncoder, &temporaryModelDirectory, error);
