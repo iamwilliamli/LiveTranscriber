@@ -100,7 +100,7 @@ enum MeetingAnalysisService {
 
         let context = TranscriptContextBuilder.boundaryDigest(from: transcript, profile: .localQwenSummary)
         let rawOutput = try await Task.detached(priority: .userInitiated) { () throws -> String in
-            try LocalLlamaBridge.generateText(
+            try LocalLlamaBridge.generateTextAdaptingToAppState(
                 withModelAtPath: locatedModel.url.path,
                 systemPrompt: """
                 You extract structured meeting notes from noisy automatic speech recognition transcripts. Use only information present in the transcript. Return JSON only, with no Markdown, prose wrapper, or thinking text.

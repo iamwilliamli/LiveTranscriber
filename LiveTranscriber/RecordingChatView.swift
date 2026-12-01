@@ -382,7 +382,7 @@ final class RecordingChatEngine: ObservableObject {
         )
 
         return try await Task.detached(priority: .userInitiated) { () throws -> String in
-            try LocalLlamaBridge.generateText(
+            try LocalLlamaBridge.generateTextAdaptingToAppState(
                 withModelAtPath: modelPath,
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,

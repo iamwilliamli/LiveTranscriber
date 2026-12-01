@@ -33,11 +33,67 @@ final class HomeScreenQuickActionRouter {
     }
 }
 
+/// Tracks whether the app may submit GPU (Metal) work.
+///
+/// iOS rejects Metal command buffers from apps that are in the background, so
+/// local models (Whisper) must fall back to the CPU while the app is backgrounded,
+/// for example while recording with the screen locked. The flag is read from
+/// background queues, so it is guarded by a lock instead of the main actor.
+final class AppGPUAvailability: @unchecked Sendable {
+    static let shared = AppGPUAvailability()
+
+    private let lock = NSLock()
+    private var isInForeground = true
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {}
+
+    var allowsGPUWork: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isInForeground
+    }
+
+    @MainActor
+    func startObserving(application: UIApplication) {
+        guard observers.isEmpty else {
+            return
+        }
+
+        setInForeground(application.applicationState != .background)
+
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.setInForeground(false)
+            },
+            center.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.setInForeground(true)
+            }
+        ]
+    }
+
+    private func setInForeground(_ value: Bool) {
+        lock.lock()
+        isInForeground = value
+        lock.unlock()
+    }
+}
+
 final class LiveTranscriberAppDelegate: NSObject, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        AppGPUAvailability.shared.startObserving(application: application)
         application.shortcutItems = []
         return true
     }

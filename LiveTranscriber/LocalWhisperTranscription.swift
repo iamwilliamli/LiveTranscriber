@@ -1272,13 +1272,33 @@ private func transcribeWithWhisperBridge(
         return Data(bytes: baseAddress, count: buffer.count * MemoryLayout<Float>.stride)
     }
 
-    let segments = try LocalWhisperBridge.transcribeSamples(
-        sampleData,
-        modelPath: modelURL.path,
-        languageCode: languageCode.isEmpty ? "auto" : languageCode,
-        useCoreMLEncoder: LocalWhisperModelManager.isCoreMLEncoderLoadingEnabled,
-        progressHandler: progressHandler
-    )
+    let resolvedLanguageCode = languageCode.isEmpty ? "auto" : languageCode
+    let useCoreMLEncoder = LocalWhisperModelManager.isCoreMLEncoderLoadingEnabled
+    let useGPU = AppGPUAvailability.shared.allowsGPUWork
+    let segments: [LocalWhisperBridgeSegment]
+    do {
+        segments = try LocalWhisperBridge.transcribeSamples(
+            sampleData,
+            modelPath: modelURL.path,
+            languageCode: resolvedLanguageCode,
+            useCoreMLEncoder: useCoreMLEncoder,
+            useGPU: useGPU,
+            keepModelLoaded: false,
+            progressHandler: progressHandler
+        )
+    } catch where useGPU && !AppGPUAvailability.shared.allowsGPUWork {
+        // The app moved to the background mid-run and iOS rejected the Metal work.
+        // Retry the same audio on the CPU instead of failing the whole transcription.
+        segments = try LocalWhisperBridge.transcribeSamples(
+            sampleData,
+            modelPath: modelURL.path,
+            languageCode: resolvedLanguageCode,
+            useCoreMLEncoder: useCoreMLEncoder,
+            useGPU: false,
+            keepModelLoaded: false,
+            progressHandler: progressHandler
+        )
+    }
 
     return segments.compactMap { segment in
         let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)

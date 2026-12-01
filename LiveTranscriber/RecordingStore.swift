@@ -2084,26 +2084,40 @@ final class RecordingStore: ObservableObject {
             recordingDuration: Double(currentItem.durationSeconds)
         )
         let edits = [(lineID: lineID, text: text)] + consecutiveFollowingLines
-        var updatedTranscript = transcript
+        // Parse the transcript and line locations once for the whole batch. Applying a speaker
+        // to many consecutive lines used to re-split, re-scan and re-join the full transcript
+        // and re-sort all speaker segments for every edited line: O(edits x lines).
+        let locations = Self.transcriptLineLocations(
+            in: transcript,
+            recordingDuration: Double(currentItem.durationSeconds)
+        )
+        var locationIndexByID: [String: Int] = [:]
+        for (locationIndex, location) in locations.enumerated() where locationIndexByID[location.id] == nil {
+            locationIndexByID[location.id] = locationIndex
+        }
+        var transcriptLines = Self.editableTranscriptLines(in: transcript)
         var updatedSpeakerDiarization = currentItem.speakerDiarization
 
         for edit in edits {
             let spokenText = Self.cleanedTranscriptLineText(edit.text)
             let replacementText = speaker.map { "\($0): \(spokenText)" } ?? spokenText
-            updatedTranscript = try Self.replacingTranscriptLine(
-                in: updatedTranscript,
-                lineID: edit.lineID,
-                replacementText: replacementText
-            )
-            updatedSpeakerDiarization = try Self.updatingSpeakerDiarization(
+            try transcriptLines.replaceLine(id: edit.lineID, replacementText: Self.cleanedTranscriptLineText(replacementText))
+            guard let targetLineIndex = locationIndexByID[edit.lineID] else {
+                throw RecordingTranscriptEditError.lineMissing
+            }
+            updatedSpeakerDiarization = Self.updatingSpeakerDiarization(
                 updatedSpeakerDiarization,
-                in: transcript,
-                lineID: edit.lineID,
+                locations: locations,
+                targetLineIndex: targetLineIndex,
                 speaker: speaker,
-                spokenText: spokenText,
-                recordingDuration: Double(currentItem.durationSeconds)
+                spokenText: spokenText
             )
         }
+        if var diarization = updatedSpeakerDiarization {
+            diarization.segments.sort(by: Self.speakerSegmentPrecedes)
+            updatedSpeakerDiarization = diarization
+        }
+        let updatedTranscript = transcriptLines.joinedText
         try updatedTranscript.write(to: transcriptURL, atomically: true, encoding: .utf8)
 
         recordings[index].transcriptPreview = updatedTranscript.plainTranscriptTextForIntelligence
@@ -2148,37 +2162,79 @@ final class RecordingStore: ObservableObject {
         }
     }
 
-    private static func replacingTranscriptLine(
-        in transcript: String,
-        lineID: String,
-        replacementText: String
-    ) throws -> String {
-        let normalizedTranscript = transcript
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        var lines = normalizedTranscript.components(separatedBy: "\n")
-        let cleanedReplacementText = cleanedTranscriptLineText(replacementText)
+    /// Transcript lines with the line IDs used by the transcript UI ("<offset>-<time>"),
+    /// where offset counts non-empty lines only, matching `StoredTranscriptLine.parse`
+    /// (`split(whereSeparator: \.isNewline)` drops empty lines). Counting blank lines here
+    /// made edits fail with "line missing" for any line after a blank line.
+    private struct EditableTranscriptLines {
+        var lines: [String]
+        var componentIndexByID: [String: Int]
 
-        for offset in lines.indices {
-            let line = lines[offset].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard line.hasPrefix("["),
-                  let closingBracket = line.firstIndex(of: "]") else {
-                continue
-            }
-
-            let timeText = String(line[line.index(after: line.startIndex)..<closingBracket])
-            let currentLineID = "\(offset)-\(timeText)"
-            guard currentLineID == lineID else {
-                continue
-            }
-
-            lines[offset] = cleanedReplacementText.isEmpty
-                ? "[\(timeText)]"
-                : "[\(timeText)] \(cleanedReplacementText)"
-            return lines.joined(separator: "\n")
+        var joinedText: String {
+            lines.joined(separator: "\n")
         }
 
-        throw RecordingTranscriptEditError.lineMissing
+        mutating func replaceLine(id: String, replacementText: String) throws {
+            guard let componentIndex = componentIndexByID[id] else {
+                throw RecordingTranscriptEditError.lineMissing
+            }
+            let line = lines[componentIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let timeText = RecordingStore.transcriptTimeText(in: line) else {
+                throw RecordingTranscriptEditError.lineMissing
+            }
+            lines[componentIndex] = replacementText.isEmpty
+                ? "[\(timeText)]"
+                : "[\(timeText)] \(replacementText)"
+        }
+    }
+
+    private static func editableTranscriptLines(in transcript: String) -> EditableTranscriptLines {
+        let lines = normalizedTranscriptComponents(transcript)
+        var componentIndexByID: [String: Int] = [:]
+        forEachTimedTranscriptLine(in: lines) { componentIndex, lineID, _ in
+            if componentIndexByID[lineID] == nil {
+                componentIndexByID[lineID] = componentIndex
+            }
+        }
+        return EditableTranscriptLines(lines: lines, componentIndexByID: componentIndexByID)
+    }
+
+    private static func normalizedTranscriptComponents(_ transcript: String) -> [String] {
+        transcript
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+    }
+
+    nonisolated fileprivate static func transcriptTimeText(in trimmedLine: String) -> String? {
+        guard trimmedLine.hasPrefix("["),
+              let closingBracket = trimmedLine.firstIndex(of: "]") else {
+            return nil
+        }
+        return String(trimmedLine[trimmedLine.index(after: trimmedLine.startIndex)..<closingBracket])
+    }
+
+    /// Calls `body` for each line that starts with a `[time]` prefix, with its index in
+    /// `lines`, its UI line ID and its time text.
+    private static func forEachTimedTranscriptLine(
+        in lines: [String],
+        _ body: (_ componentIndex: Int, _ lineID: String, _ timeText: String) -> Void
+    ) {
+        var nonEmptyOffset = 0
+        for componentIndex in lines.indices {
+            let rawLine = lines[componentIndex]
+            guard !rawLine.isEmpty else {
+                continue
+            }
+            let offset = nonEmptyOffset
+            nonEmptyOffset += 1
+
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let timeText = transcriptTimeText(in: line) else {
+                continue
+            }
+            body(componentIndex, "\(offset)-\(timeText)", timeText)
+        }
     }
 
     private static func cleanedTranscriptLineText(_ text: String) -> String {
@@ -2227,21 +2283,23 @@ final class RecordingStore: ObservableObject {
         }
     }
 
+    private static func speakerSegmentPrecedes(_ lhs: RecordingSpeakerSegment, _ rhs: RecordingSpeakerSegment) -> Bool {
+        if lhs.startSeconds == rhs.startSeconds {
+            return lhs.endSeconds < rhs.endSeconds
+        }
+        return lhs.startSeconds < rhs.startSeconds
+    }
+
+    /// Updates the speaker segment for one transcript line. `existing.segments` must be sorted
+    /// by `speakerSegmentPrecedes`; the result keeps them sorted, so the closest segment is found
+    /// by binary search instead of a scan, and the caller sorts once after a batch of edits.
     private static func updatingSpeakerDiarization(
         _ existing: RecordingSpeakerDiarization?,
-        in transcript: String,
-        lineID: String,
+        locations: [TranscriptLineLocation],
+        targetLineIndex: Int,
         speaker: String?,
-        spokenText: String,
-        recordingDuration: Double
-    ) throws -> RecordingSpeakerDiarization? {
-        let locations = transcriptLineLocations(
-            in: transcript,
-            recordingDuration: recordingDuration
-        )
-        guard let targetLineIndex = locations.firstIndex(where: { $0.id == lineID }) else {
-            throw RecordingTranscriptEditError.lineMissing
-        }
+        spokenText: String
+    ) -> RecordingSpeakerDiarization? {
         let target = locations[targetLineIndex]
 
         guard existing != nil || speaker != nil else {
@@ -2256,11 +2314,11 @@ final class RecordingStore: ObservableObject {
             schemaVersion: 1
         )
         var segments = diarization.segments
-
-        let closestSegment = segments.indices.min { lhs, rhs in
-            abs(segments[lhs].startSeconds - target.startSeconds)
-                < abs(segments[rhs].startSeconds - target.startSeconds)
+        if existing == nil || !segments.isSorted(by: speakerSegmentPrecedes) {
+            segments.sort(by: speakerSegmentPrecedes)
         }
+
+        let closestSegment = closestSegmentIndex(in: segments, to: target.startSeconds)
         let matchingSegmentIndex: Int?
         if let closestSegment,
            abs(segments[closestSegment].startSeconds - target.startSeconds) <= 0.75 {
@@ -2276,47 +2334,51 @@ final class RecordingStore: ObservableObject {
             segments[matchingSegmentIndex].speaker = speaker
             segments[matchingSegmentIndex].text = spokenText
         } else {
-            segments.append(
-                RecordingSpeakerSegment(
-                    startSeconds: target.startSeconds,
-                    endSeconds: target.endSeconds,
-                    speaker: speaker,
-                    text: spokenText
-                )
+            let newSegment = RecordingSpeakerSegment(
+                startSeconds: target.startSeconds,
+                endSeconds: target.endSeconds,
+                speaker: speaker,
+                text: spokenText
             )
+            let insertionIndex = segments.partitioningIndex { speakerSegmentPrecedes(newSegment, $0) }
+            segments.insert(newSegment, at: insertionIndex)
         }
 
-        diarization.segments = segments.sorted {
-            if $0.startSeconds == $1.startSeconds {
-                return $0.endSeconds < $1.endSeconds
-            }
-            return $0.startSeconds < $1.startSeconds
-        }
+        diarization.segments = segments
         diarization.generatedAt = Date()
         return diarization
+    }
+
+    /// Index of the segment whose start is closest to `seconds`, preferring the lowest index on
+    /// ties (the same result as a linear `min` scan). `segments` must be sorted by start time.
+    private static func closestSegmentIndex(in segments: [RecordingSpeakerSegment], to seconds: Double) -> Int? {
+        guard !segments.isEmpty else {
+            return nil
+        }
+
+        let upper = segments.partitioningIndex { $0.startSeconds >= seconds }
+        let lower = upper - 1
+        let lowerDistance = segments.indices.contains(lower) ? abs(segments[lower].startSeconds - seconds) : .infinity
+        let upperDistance = segments.indices.contains(upper) ? abs(segments[upper].startSeconds - seconds) : .infinity
+
+        if lowerDistance <= upperDistance {
+            // Several segments can share a start time; return the first of them.
+            let start = segments[lower].startSeconds
+            return segments.partitioningIndex { $0.startSeconds >= start }
+        }
+        return upper
     }
 
     private static func transcriptLineLocations(
         in transcript: String,
         recordingDuration: Double
     ) -> [TranscriptLineLocation] {
-        let normalizedTranscript = transcript
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalizedTranscript.components(separatedBy: "\n")
         var starts: [(id: String, startSeconds: Double)] = []
-
-        for offset in lines.indices {
-            let line = lines[offset].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard line.hasPrefix("["),
-                  let closingBracket = line.firstIndex(of: "]") else {
-                continue
-            }
-            let timeText = String(line[line.index(after: line.startIndex)..<closingBracket])
+        forEachTimedTranscriptLine(in: normalizedTranscriptComponents(transcript)) { _, lineID, timeText in
             guard let startSeconds = transcriptTimestampSeconds(timeText) else {
-                continue
+                return
             }
-            starts.append((id: "\(offset)-\(timeText)", startSeconds: startSeconds))
+            starts.append((id: lineID, startSeconds: startSeconds))
         }
 
         let safeRecordingEnd = max(recordingDuration, starts.last?.startSeconds ?? 0)
@@ -3360,7 +3422,7 @@ final class RecordingStore: ObservableObject {
         ].joined(separator: "|")
     }
 
-    private func transcriptModificationTime(for item: RecordingItem) -> TimeInterval {
+    func transcriptModificationTime(for item: RecordingItem) -> TimeInterval {
         let url = transcriptURL(for: item)
         return ((try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast).timeIntervalSinceReferenceDate
     }
@@ -6611,5 +6673,33 @@ private actor RecordingMetadataCloudCoordinator: CKSyncEngineDelegate {
             completedDeletionRecordNames.sorted(),
             forKey: Self.completedDeletionsDefaultsKey
         )
+    }
+}
+
+private extension Array {
+    /// Binary search: the first index where `belongsInSecondPartition` is true, assuming the
+    /// array is partitioned (all false elements before all true elements).
+    func partitioningIndex(where belongsInSecondPartition: (Element) -> Bool) -> Int {
+        var low = 0
+        var high = count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if belongsInSecondPartition(self[mid]) {
+                high = mid
+            } else {
+                low = mid + 1
+            }
+        }
+        return low
+    }
+
+    func isSorted(by areInIncreasingOrder: (Element, Element) -> Bool) -> Bool {
+        guard count > 1 else {
+            return true
+        }
+        for index in 1..<count where areInIncreasingOrder(self[index], self[index - 1]) {
+            return false
+        }
+        return true
     }
 }

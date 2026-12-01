@@ -1922,10 +1922,10 @@ struct RecordingsView: View {
             return nil
         }
 
-        let transcript = store.transcriptText(for: item)
-        guard let line = StoredTranscriptLine.parse(transcript).first(where: { line in
-            normalizedSearchText("[\(line.timeText)] \(line.text)").contains(normalizedQuery)
-        }) else {
+        guard let line = TranscriptSearchLineCache.shared
+            .lines(for: item, store: store)
+            .first(where: { $0.normalizedText.contains(normalizedQuery) })?
+            .line else {
             return nil
         }
 
@@ -8103,6 +8103,45 @@ private struct RecordingAudioParameterGroup<Content: View>: View {
                     .stroke(AppTheme.cardBorder.opacity(0.72), lineWidth: 1)
             }
         }
+    }
+}
+
+/// Parsed, search-normalized transcript lines per recording for the search results list.
+///
+/// Each search result row looks up the first matching transcript line. Doing that by reading
+/// the transcript file, parsing, sorting and folding every line on the main thread made every
+/// keystroke cost O(results x transcript lines) of disk I/O and string work. Lines are now
+/// parsed once per transcript revision (file name + modification time) and reused.
+@MainActor
+private final class TranscriptSearchLineCache {
+    struct SearchLine {
+        let line: StoredTranscriptLine
+        let normalizedText: String
+    }
+
+    private struct Entry {
+        let signature: String
+        let lines: [SearchLine]
+    }
+
+    static let shared = TranscriptSearchLineCache()
+
+    private var entries: [RecordingItem.ID: Entry] = [:]
+
+    func lines(for item: RecordingItem, store: RecordingStore) -> [SearchLine] {
+        let signature = "\(item.transcriptFileName)|\(store.transcriptModificationTime(for: item))"
+        if let entry = entries[item.id], entry.signature == signature {
+            return entry.lines
+        }
+
+        let lines = StoredTranscriptLine.parse(store.transcriptText(for: item)).map { line in
+            SearchLine(
+                line: line,
+                normalizedText: "[\(line.timeText)] \(line.text)".normalizedForRecordingSearch
+            )
+        }
+        entries[item.id] = Entry(signature: signature, lines: lines)
+        return lines
     }
 }
 
