@@ -1283,6 +1283,7 @@ private func transcribeWithWhisperBridge(
             languageCode: resolvedLanguageCode,
             useCoreMLEncoder: useCoreMLEncoder,
             useGPU: useGPU,
+            keepModelLoaded: false,
             progressHandler: progressHandler
         )
     } catch where useGPU && !AppGPUAvailability.shared.allowsGPUWork {
@@ -1294,6 +1295,7 @@ private func transcribeWithWhisperBridge(
             languageCode: resolvedLanguageCode,
             useCoreMLEncoder: useCoreMLEncoder,
             useGPU: false,
+            keepModelLoaded: false,
             progressHandler: progressHandler
         )
     }

@@ -333,6 +333,130 @@ static NSString *LTWhisperModelPathForCoreMLEncoderPreference(NSString *modelPat
     return temporaryModelPath;
 }
 
+static struct whisper_context *LTWhisperCreateContext(LTWhisperRuntime *runtime,
+                                                      NSString *modelPath,
+                                                      BOOL useCoreMLEncoder,
+                                                      BOOL useGPU,
+                                                      NSString **temporaryModelDirectory,
+                                                      NSError **error) {
+    struct whisper_context_params contextParams = runtime->context_default_params();
+    contextParams.use_gpu = useGPU ? true : false;
+
+    NSString *createdTemporaryDirectory = nil;
+    NSString *loadModelPath = LTWhisperModelPathForCoreMLEncoderPreference(modelPath, useCoreMLEncoder, &createdTemporaryDirectory, error);
+    if (loadModelPath == nil) {
+        return NULL;
+    }
+
+    struct whisper_context *context = runtime->init_from_file_with_params(loadModelPath.fileSystemRepresentation, contextParams);
+    if (context == NULL) {
+        if (createdTemporaryDirectory != nil) {
+            [NSFileManager.defaultManager removeItemAtPath:createdTemporaryDirectory error:nil];
+        }
+        if (error != NULL) {
+            *error = LTWhisperMakeError(LocalWhisperBridgeErrorContextCreationFailed, @"Local Whisper could not load the selected model.");
+        }
+        return NULL;
+    }
+
+    *temporaryModelDirectory = createdTemporaryDirectory;
+    return context;
+}
+
+static void LTWhisperFreeContext(LTWhisperRuntime *runtime, struct whisper_context *context, NSString *temporaryModelDirectory) {
+    if (context != NULL) {
+        runtime->free_context(context);
+    }
+    if (temporaryModelDirectory != nil) {
+        [NSFileManager.defaultManager removeItemAtPath:temporaryModelDirectory error:nil];
+    }
+}
+
+static NSArray<LocalWhisperBridgeSegment *> *LTWhisperRunFull(LTWhisperRuntime *runtime,
+                                                              struct whisper_context *context,
+                                                              NSData *samples,
+                                                              NSUInteger sampleCount,
+                                                              NSString *languageCode,
+                                                              LocalWhisperBridgeProgressHandler progressHandler,
+                                                              NSError **error) {
+    struct whisper_full_params params = runtime->full_default_params(0);
+    NSInteger activeProcessorCount = NSProcessInfo.processInfo.activeProcessorCount;
+    params.n_threads = (int)MAX(2, MIN(activeProcessorCount - 1, 4));
+    params.translate = false;
+    params.no_timestamps = false;
+    params.single_segment = false;
+    params.print_progress = false;
+    params.print_realtime = false;
+    params.print_timestamps = false;
+    params.max_len = 80;
+    params.split_on_word = true;
+    params.language = languageCode.length > 0 ? languageCode.UTF8String : "auto";
+    params.detect_language = languageCode.length == 0 || [languageCode isEqualToString:@"auto"];
+    LocalWhisperBridgeProgressHandler progressHandlerCopy = [progressHandler copy];
+    if (progressHandlerCopy != nil) {
+        params.progress_callback = LTWhisperProgressCallback;
+        params.progress_callback_user_data = (__bridge void *)progressHandlerCopy;
+    }
+
+    int result = runtime->full(context, params, samples.bytes, (int)sampleCount);
+    if (result != 0) {
+        if (error != NULL) {
+            *error = LTWhisperMakeError(LocalWhisperBridgeErrorTranscriptionFailed, @"Local Whisper transcription failed.");
+        }
+        return nil;
+    }
+
+    int segmentCount = MAX(runtime->full_n_segments(context), 0);
+    NSMutableArray<LocalWhisperBridgeSegment *> *segments = [NSMutableArray arrayWithCapacity:(NSUInteger)segmentCount];
+    NSCharacterSet *trimSet = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    for (int index = 0; index < segmentCount; index++) {
+        const char *textPointer = runtime->full_get_segment_text(context, index);
+        if (textPointer == NULL) {
+            continue;
+        }
+
+        NSString *text = [[NSString stringWithUTF8String:textPointer] stringByTrimmingCharactersInSet:trimSet];
+        if (text.length == 0) {
+            continue;
+        }
+
+        int64_t centiseconds = runtime->full_get_segment_t0(context, index);
+        int64_t endCentiseconds = runtime->full_get_segment_t1(context, index);
+        NSTimeInterval startSeconds = MAX((NSTimeInterval)centiseconds / 100.0, 0);
+        NSTimeInterval endSeconds = MAX((NSTimeInterval)endCentiseconds / 100.0, startSeconds);
+        [segments addObject:[[LocalWhisperBridgeSegment alloc] initWithStartSeconds:startSeconds
+                                                                         endSeconds:endSeconds
+                                                                               text:text]];
+    }
+
+    return segments;
+}
+
+// A single reusable context for callers that transcribe many short chunks of the same
+// model (live transcription). Loading a ggml model, and compiling its Core ML encoder,
+// takes far longer than transcribing an 8 second chunk, so reloading per chunk wastes
+// battery, spikes memory and lets transcription fall behind the recording.
+// All access goes through LTWhisperCachedContextLock because whisper_full is not reentrant.
+static NSLock *LTWhisperCachedContextLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        lock = [[NSLock alloc] init];
+    });
+    return lock;
+}
+
+static struct whisper_context *LTWhisperCachedContext = NULL;
+static NSString *LTWhisperCachedTemporaryDirectory = nil;
+static NSString *LTWhisperCachedContextKey = nil;
+
+static void LTWhisperReleaseCachedContextLocked(LTWhisperRuntime *runtime) {
+    LTWhisperFreeContext(runtime, LTWhisperCachedContext, LTWhisperCachedTemporaryDirectory);
+    LTWhisperCachedContext = NULL;
+    LTWhisperCachedTemporaryDirectory = nil;
+    LTWhisperCachedContextKey = nil;
+}
+
 @implementation LocalWhisperBridge
 
 + (NSArray<LocalWhisperBridgeSegment *> *)transcribeSamples:(NSData *)samples
@@ -346,6 +470,7 @@ static NSString *LTWhisperModelPathForCoreMLEncoderPreference(NSString *modelPat
                       languageCode:languageCode
                   useCoreMLEncoder:useCoreMLEncoder
                             useGPU:YES
+                   keepModelLoaded:NO
                    progressHandler:progressHandler
                              error:error];
 }
@@ -355,6 +480,7 @@ static NSString *LTWhisperModelPathForCoreMLEncoderPreference(NSString *modelPat
                                               languageCode:(NSString *)languageCode
                                          useCoreMLEncoder:(BOOL)useCoreMLEncoder
                                                     useGPU:(BOOL)useGPU
+                                           keepModelLoaded:(BOOL)keepModelLoaded
                                            progressHandler:(LocalWhisperBridgeProgressHandler)progressHandler
                                                      error:(NSError **)error {
     if (samples.length == 0 || samples.length % sizeof(float) != 0) {
@@ -377,85 +503,52 @@ static NSString *LTWhisperModelPathForCoreMLEncoderPreference(NSString *modelPat
         return nil;
     }
 
-    struct whisper_context_params contextParams = runtime.context_default_params();
-    contextParams.use_gpu = useGPU ? true : false;
-
-    NSString *temporaryModelDirectory = nil;
-    NSString *loadModelPath = LTWhisperModelPathForCoreMLEncoderPreference(modelPath, useCoreMLEncoder, &temporaryModelDirectory, error);
-    if (loadModelPath == nil) {
-        return nil;
+    if (!keepModelLoaded) {
+        NSString *temporaryModelDirectory = nil;
+        struct whisper_context *context = LTWhisperCreateContext(&runtime, modelPath, useCoreMLEncoder, useGPU, &temporaryModelDirectory, error);
+        if (context == NULL) {
+            return nil;
+        }
+        NSArray<LocalWhisperBridgeSegment *> *segments = LTWhisperRunFull(&runtime, context, samples, sampleCount, languageCode, progressHandler, error);
+        LTWhisperFreeContext(&runtime, context, temporaryModelDirectory);
+        return segments;
     }
 
-    struct whisper_context *context = runtime.init_from_file_with_params(loadModelPath.fileSystemRepresentation, contextParams);
-    if (context == NULL) {
-        if (temporaryModelDirectory != nil) {
-            [NSFileManager.defaultManager removeItemAtPath:temporaryModelDirectory error:nil];
+    NSString *contextKey = [NSString stringWithFormat:@"%@|coreml=%d|gpu=%d", modelPath, useCoreMLEncoder ? 1 : 0, useGPU ? 1 : 0];
+    NSLock *lock = LTWhisperCachedContextLock();
+    [lock lock];
+    if (LTWhisperCachedContext == NULL || ![LTWhisperCachedContextKey isEqualToString:contextKey]) {
+        LTWhisperReleaseCachedContextLocked(&runtime);
+        NSString *temporaryModelDirectory = nil;
+        struct whisper_context *context = LTWhisperCreateContext(&runtime, modelPath, useCoreMLEncoder, useGPU, &temporaryModelDirectory, error);
+        if (context == NULL) {
+            [lock unlock];
+            return nil;
         }
-        if (error != NULL) {
-            *error = LTWhisperMakeError(LocalWhisperBridgeErrorContextCreationFailed, @"Local Whisper could not load the selected model.");
-        }
-        return nil;
+        LTWhisperCachedContext = context;
+        LTWhisperCachedTemporaryDirectory = temporaryModelDirectory;
+        LTWhisperCachedContextKey = contextKey;
     }
 
-    struct whisper_full_params params = runtime.full_default_params(0);
-    NSInteger activeProcessorCount = NSProcessInfo.processInfo.activeProcessorCount;
-    params.n_threads = (int)MAX(2, MIN(activeProcessorCount - 1, 4));
-    params.translate = false;
-    params.no_timestamps = false;
-    params.single_segment = false;
-    params.print_progress = false;
-    params.print_realtime = false;
-    params.print_timestamps = false;
-    params.max_len = 80;
-    params.split_on_word = true;
-    params.language = languageCode.length > 0 ? languageCode.UTF8String : "auto";
-    params.detect_language = languageCode.length == 0 || [languageCode isEqualToString:@"auto"];
-    LocalWhisperBridgeProgressHandler progressHandlerCopy = [progressHandler copy];
-    if (progressHandlerCopy != nil) {
-        params.progress_callback = LTWhisperProgressCallback;
-        params.progress_callback_user_data = (__bridge void *)progressHandlerCopy;
+    NSArray<LocalWhisperBridgeSegment *> *segments = LTWhisperRunFull(&runtime, LTWhisperCachedContext, samples, sampleCount, languageCode, progressHandler, error);
+    if (segments == nil) {
+        // Do not reuse a context whose last run failed (for example a rejected GPU command buffer).
+        LTWhisperReleaseCachedContextLocked(&runtime);
     }
-
-    int result = runtime.full(context, params, samples.bytes, (int)sampleCount);
-    if (result != 0) {
-        runtime.free_context(context);
-        if (temporaryModelDirectory != nil) {
-            [NSFileManager.defaultManager removeItemAtPath:temporaryModelDirectory error:nil];
-        }
-        if (error != NULL) {
-            *error = LTWhisperMakeError(LocalWhisperBridgeErrorTranscriptionFailed, @"Local Whisper transcription failed.");
-        }
-        return nil;
-    }
-
-    int segmentCount = MAX(runtime.full_n_segments(context), 0);
-    NSMutableArray<LocalWhisperBridgeSegment *> *segments = [NSMutableArray arrayWithCapacity:(NSUInteger)segmentCount];
-    NSCharacterSet *trimSet = NSCharacterSet.whitespaceAndNewlineCharacterSet;
-    for (int index = 0; index < segmentCount; index++) {
-        const char *textPointer = runtime.full_get_segment_text(context, index);
-        if (textPointer == NULL) {
-            continue;
-        }
-
-        NSString *text = [[NSString stringWithUTF8String:textPointer] stringByTrimmingCharactersInSet:trimSet];
-        if (text.length == 0) {
-            continue;
-        }
-
-        int64_t centiseconds = runtime.full_get_segment_t0(context, index);
-        int64_t endCentiseconds = runtime.full_get_segment_t1(context, index);
-        NSTimeInterval startSeconds = MAX((NSTimeInterval)centiseconds / 100.0, 0);
-        NSTimeInterval endSeconds = MAX((NSTimeInterval)endCentiseconds / 100.0, startSeconds);
-        [segments addObject:[[LocalWhisperBridgeSegment alloc] initWithStartSeconds:startSeconds
-                                                                         endSeconds:endSeconds
-                                                                               text:text]];
-    }
-
-    runtime.free_context(context);
-    if (temporaryModelDirectory != nil) {
-        [NSFileManager.defaultManager removeItemAtPath:temporaryModelDirectory error:nil];
-    }
+    [lock unlock];
     return segments;
+}
+
++ (void)releaseCachedModel {
+    LTWhisperRuntime runtime = {0};
+    if (!LTWhisperLoadRuntime(&runtime, NULL)) {
+        return;
+    }
+
+    NSLock *lock = LTWhisperCachedContextLock();
+    [lock lock];
+    LTWhisperReleaseCachedContextLocked(&runtime);
+    [lock unlock];
 }
 
 @end

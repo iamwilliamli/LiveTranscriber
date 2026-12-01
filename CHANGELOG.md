@@ -27,6 +27,9 @@ All notable changes to LiveTranscriber will be documented in this file.
 - Fixed recordings silently stopping after a phone call, Siri, another app taking the microphone, or a media services reset; capture now resumes automatically and shows an "Interrupted" status while waiting.
 - Fixed local Whisper live and saved-recording transcription failing in the background by falling back to the CPU, since iOS rejects GPU work from backgrounded apps.
 - Fixed live local Whisper retrying a failed chunk in a tight loop, which pinned the CPU and repeated the same error.
+- Fixed live local Whisper reloading the model (and its Core ML encoder) for every 8 second chunk; the model now stays loaded for the whole recording and is released when it stops.
+- Fixed local Qwen summaries, meeting analysis and recording chat failing in the background by running them on the CPU there, including the KQV and host-tensor ops llama.cpp would otherwise still offload to Metal.
+- Fixed SRT and VTT exports of transcripts without timestamps producing an empty file; they now contain one cue spanning the recording.
 - Fixed stopping a recording from the background (Live Activity, Control Center, Siri) being suspended mid-finalization by holding a background task until the file and transcript are finalized.
 - Fixed iOS 26 summary generation returning English summaries for Chinese semantic notes by adding explicit expected-output-language prompts, language-script validation, and a retry path.
 - Fixed poor iOS 26 FoundationModels summaries caused by schema/JSON-style prompting that copied or lightly rewrote noisy ASR text.

@@ -70,9 +70,9 @@ struct TranscriptExportService {
         case .markdown:
             return markdown(for: item, transcript: transcript, lines: lines)
         case .srt:
-            return subtitle(lines: lines, format: .srt)
+            return subtitle(lines: subtitleLines(for: item, transcript: transcript, lines: lines), format: .srt)
         case .vtt:
-            return subtitle(lines: lines, format: .vtt)
+            return subtitle(lines: subtitleLines(for: item, transcript: transcript, lines: lines), format: .vtt)
         case .json:
             return try json(for: item, transcript: transcript, lines: lines)
         }
@@ -171,6 +171,37 @@ struct TranscriptExportService {
         case vtt
     }
 
+    /// Subtitle formats need timed cues. A transcript without `[mm:ss:cc]` timestamps used to
+    /// export as an empty SRT file or a VTT header with no cues, so fall back to one cue
+    /// spanning the recording.
+    private static func subtitleLines(
+        for item: RecordingItem,
+        transcript: String,
+        lines: [ExportTranscriptLine]
+    ) -> [ExportTranscriptLine] {
+        guard lines.isEmpty else {
+            return lines
+        }
+
+        let text = transcript
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        guard !text.isEmpty else {
+            return []
+        }
+        let durationSeconds = TimeInterval(item.durationSeconds)
+        return [
+            ExportTranscriptLine(
+                startSeconds: 0,
+                timeText: "00:00:00",
+                text: text,
+                endSeconds: durationSeconds > 0 ? durationSeconds : nil
+            )
+        ]
+    }
+
     private static func subtitle(lines: [ExportTranscriptLine], format: SubtitleFormat) -> String {
         guard !lines.isEmpty else {
             return format == .vtt ? "WEBVTT\n" : ""
@@ -234,6 +265,9 @@ struct TranscriptExportService {
         guard lines.indices.contains(index) else {
             return 0
         }
+        if let endSeconds = lines[index].endSeconds {
+            return endSeconds
+        }
         if lines.indices.contains(index + 1) {
             return max(lines[index].startSeconds + 0.75, lines[index + 1].startSeconds)
         }
@@ -290,6 +324,7 @@ private struct ExportTranscriptLine: Hashable {
     let startSeconds: TimeInterval
     let timeText: String
     let text: String
+    var endSeconds: TimeInterval? = nil
 
     static func parse(_ transcript: String) -> [ExportTranscriptLine] {
         transcript

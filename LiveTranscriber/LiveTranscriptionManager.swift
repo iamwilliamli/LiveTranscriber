@@ -2679,6 +2679,10 @@ private final class LiveLocalWhisperPipeline: @unchecked Sendable {
         isCancelled = true
         isFinished = true
         stateLock.unlock()
+        // Free the model kept loaded between chunks once any in-flight chunk is done.
+        queue.async {
+            LocalWhisperBridge.releaseCachedModel()
+        }
     }
 
     func finish() async {
@@ -2690,6 +2694,7 @@ private final class LiveLocalWhisperPipeline: @unchecked Sendable {
                 }
                 self.isFinished = true
                 self.runRemainingChunk()
+                LocalWhisperBridge.releaseCachedModel()
                 continuation.resume()
             }
         }
@@ -2789,6 +2794,7 @@ private final class LiveLocalWhisperPipeline: @unchecked Sendable {
                 languageCode: resolvedLanguageCode,
                 useCoreMLEncoder: useCoreMLEncoder,
                 useGPU: useGPU,
+                keepModelLoaded: true,
                 progressHandler: nil
             )
         } catch where useGPU && !AppGPUAvailability.shared.allowsGPUWork {
@@ -2800,6 +2806,7 @@ private final class LiveLocalWhisperPipeline: @unchecked Sendable {
                 languageCode: resolvedLanguageCode,
                 useCoreMLEncoder: useCoreMLEncoder,
                 useGPU: false,
+                keepModelLoaded: true,
                 progressHandler: nil
             )
         }

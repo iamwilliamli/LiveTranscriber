@@ -476,7 +476,7 @@ enum LocalSummaryIntelligenceService {
         topP: Float
     ) async throws -> String {
         try await Task.detached(priority: .userInitiated) { () throws -> String in
-            try LocalLlamaBridge.generateText(
+            try LocalLlamaBridge.generateTextAdaptingToAppState(
                 withModelAtPath: modelPath,
                 systemPrompt: prompts.system,
                 userPrompt: prompts.user,
@@ -1365,5 +1365,45 @@ private final class LocalSummaryModelDownloader: NSObject, URLSessionDownloadDel
         }
 
         continuation.resume(returning: downloadedTemporaryURL)
+    }
+}
+
+extension LocalLlamaBridge {
+    /// Runs local generation on the GPU in the foreground and on the CPU in the background,
+    /// where iOS rejects Metal work. A run that fails because the app was backgrounded while
+    /// it was on the GPU is retried once on the CPU.
+    static func generateTextAdaptingToAppState(
+        withModelAtPath modelPath: String,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        contextTokens: Int,
+        temperature: Float,
+        topP: Float
+    ) throws -> String {
+        let useGPU = AppGPUAvailability.shared.allowsGPUWork
+        do {
+            return try generateText(
+                withModelAtPath: modelPath,
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                maxTokens: maxTokens,
+                contextTokens: contextTokens,
+                temperature: temperature,
+                topP: topP,
+                useGPU: useGPU
+            )
+        } catch where useGPU && !AppGPUAvailability.shared.allowsGPUWork {
+            return try generateText(
+                withModelAtPath: modelPath,
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                maxTokens: maxTokens,
+                contextTokens: contextTokens,
+                temperature: temperature,
+                topP: topP,
+                useGPU: false
+            )
+        }
     }
 }

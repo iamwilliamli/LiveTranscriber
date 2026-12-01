@@ -176,6 +176,26 @@ bool LTAppendTokenPiece(const llama_vocab *vocab, llama_token token, std::string
                                        temperature:(float)temperature
                                               topP:(float)topP
                                              error:(NSError **)error {
+    return [self generateTextWithModelAtPath:modelPath
+                                systemPrompt:systemPrompt
+                                  userPrompt:userPrompt
+                                   maxTokens:maxTokens
+                               contextTokens:contextTokens
+                                 temperature:temperature
+                                        topP:topP
+                                      useGPU:YES
+                                       error:error];
+}
+
++ (nullable NSString *)generateTextWithModelAtPath:(NSString *)modelPath
+                                      systemPrompt:(NSString *)systemPrompt
+                                        userPrompt:(NSString *)userPrompt
+                                         maxTokens:(NSInteger)maxTokens
+                                     contextTokens:(NSInteger)contextTokens
+                                       temperature:(float)temperature
+                                              topP:(float)topP
+                                            useGPU:(BOOL)useGPU
+                                             error:(NSError **)error {
     if (modelPath.length == 0 || systemPrompt.length == 0 || userPrompt.length == 0) {
         if (error != nullptr) {
             *error = LTLlamaMakeError(LocalLlamaBridgeErrorInvalidInput, @"The local summary request is invalid.");
@@ -194,7 +214,7 @@ bool LTAppendTokenPiece(const llama_vocab *vocab, llama_token token, std::string
 #if TARGET_OS_SIMULATOR
     modelParams.n_gpu_layers = 0;
 #else
-    modelParams.n_gpu_layers = 99;
+    modelParams.n_gpu_layers = useGPU ? 99 : 0;
 #endif
 
     std::string modelPathString = LTUTF8String(modelPath);
@@ -287,6 +307,12 @@ bool LTAppendTokenPiece(const llama_vocab *vocab, llama_token token, std::string
     contextParams.n_threads = LTThreadCount();
     contextParams.n_threads_batch = LTThreadCount();
     contextParams.no_perf = true;
+    if (!useGPU) {
+        // Keep every op on the CPU, not just the weights: with n_gpu_layers = 0 llama.cpp
+        // can still offload KQV and host-tensor ops to Metal, which iOS rejects in the background.
+        contextParams.offload_kqv = false;
+        contextParams.op_offload = false;
+    }
 
     LlamaContextPtr context(llama_init_from_model(model.get(), contextParams));
     if (context == nullptr) {
